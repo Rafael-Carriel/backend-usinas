@@ -63,7 +63,45 @@ async function loginAlamo() {
     throw new Error(`Falha no login: ${response.status} - ${text}`);
   }
 
-  return await response.json();
+  const data = await response.json();
+
+  if (!data?.Token) {
+    throw new Error("Login realizado, mas sem token retornado.");
+  }
+
+  return data;
+}
+
+function isAuthError(error) {
+  const message = String(error?.message || "").toLowerCase();
+
+  return (
+    message.includes("invalid token") ||
+    message.includes("disconnected") ||
+    message.includes("falha no login") ||
+    message.includes("401")
+  );
+}
+
+async function runWithAuthRetry(task, maxAttempts = 2) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const login = await loginAlamo();
+      return await task(login.Token);
+    } catch (error) {
+      lastError = error;
+
+      if (!isAuthError(error) || attempt === maxAttempts) {
+        throw error;
+      }
+
+      console.log(`Tentativa ${attempt} falhou por autenticação. Refazendo login...`);
+    }
+  }
+
+  throw lastError;
 }
 
 async function fetchScreen(screenName, loginToken) {
@@ -162,6 +200,12 @@ async function getUsinaDashboard(screenName, loginToken) {
   return buildDashboard(screen, tags);
 }
 
+async function getUsinaDashboardWithRetry(screenName) {
+  return await runWithAuthRetry(async (token) => {
+    return await getUsinaDashboard(screenName, token);
+  }, 3);
+}
+
 app.get("/health", async (req, res) => {
   try {
     const login = await loginAlamo();
@@ -184,9 +228,11 @@ app.get("/api/usinas", (req, res) => {
 
 app.get("/api/raw/screen/:screenName", async (req, res) => {
   try {
-    const login = await loginAlamo();
-    const screen = await fetchScreen(req.params.screenName, login.Token);
-    res.json(screen);
+    const result = await runWithAuthRetry(async (token) => {
+      return await fetchScreen(req.params.screenName, token);
+    }, 3);
+
+    res.json(result);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -194,10 +240,13 @@ app.get("/api/raw/screen/:screenName", async (req, res) => {
 
 app.get("/api/raw/tags/:screenName", async (req, res) => {
   try {
-    const login = await loginAlamo();
     const timeLastRequest = req.query.timeLastRequest || "0";
-    const tags = await fetchTags(req.params.screenName, login.Token, timeLastRequest);
-    res.json(tags);
+
+    const result = await runWithAuthRetry(async (token) => {
+      return await fetchTags(req.params.screenName, token, timeLastRequest);
+    }, 3);
+
+    res.json(result);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -205,8 +254,7 @@ app.get("/api/raw/tags/:screenName", async (req, res) => {
 
 app.get("/api/dashboard/:screenName", async (req, res) => {
   try {
-    const login = await loginAlamo();
-    const dashboard = await getUsinaDashboard(req.params.screenName, login.Token);
+    const dashboard = await getUsinaDashboardWithRetry(req.params.screenName);
     res.json(dashboard);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -215,12 +263,12 @@ app.get("/api/dashboard/:screenName", async (req, res) => {
 
 app.get("/api/dashboard-all", async (req, res) => {
   try {
-    const login = await loginAlamo();
-
     const resultados = [];
+
     for (const usina of USINAS) {
       try {
-        const dashboard = await getUsinaDashboard(usina.screenName, login.Token);
+        const dashboard = await getUsinaDashboardWithRetry(usina.screenName);
+
         resultados.push({
           ...usina,
           dashboard
@@ -242,6 +290,6 @@ app.get("/api/dashboard-all", async (req, res) => {
   }
 });
 
-app.listen(process.env.PORT || 3000, '0.0.0.0', () => {
-  console.log('Servidor rodando');
+app.listen(process.env.PORT || 3000, "0.0.0.0", () => {
+  console.log("Servidor rodando");
 });
