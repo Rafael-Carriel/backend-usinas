@@ -24,6 +24,11 @@ const USINAS = [
   { screenName: "pch_invernadinha", nome: "Invernadinha", tipo: "PCH" }
 ];
 
+// Cache do token para evitar login toda hora
+let cachedToken = null;
+let cachedLoginAt = 0;
+const TOKEN_CACHE_MS = 5 * 60 * 1000; // 5 minutos
+
 function getBaseHeaders(refererScreen = "pch_lajeado", csrfToken = CSRF) {
   return {
     "Accept": "*/*",
@@ -36,6 +41,15 @@ function getBaseHeaders(refererScreen = "pch_lajeado", csrfToken = CSRF) {
     "X-Csrf-Token": csrfToken,
     "User-Agent": "Mozilla/5.0"
   };
+}
+
+function isAuthError(error) {
+  const message = String(error?.message || "").toLowerCase();
+  return (
+    message.includes("invalid token") ||
+    message.includes("disconnected") ||
+    message.includes("401")
+  );
 }
 
 async function loginAlamo() {
@@ -66,42 +80,26 @@ async function loginAlamo() {
   const data = await response.json();
 
   if (!data?.Token) {
-    throw new Error("Login realizado, mas sem token retornado.");
+    throw new Error("Login sem token retornado.");
   }
 
-  return data;
+  cachedToken = data.Token;
+  cachedLoginAt = Date.now();
+
+  console.log("Login realizado com sucesso.");
+
+  return data.Token;
 }
 
-function isAuthError(error) {
-  const message = String(error?.message || "").toLowerCase();
+async function getToken(forceRefresh = false) {
+  const tokenAindaValido =
+    cachedToken && (Date.now() - cachedLoginAt < TOKEN_CACHE_MS);
 
-  return (
-    message.includes("invalid token") ||
-    message.includes("disconnected") ||
-    message.includes("falha no login") ||
-    message.includes("401")
-  );
-}
-
-async function runWithAuthRetry(task, maxAttempts = 2) {
-  let lastError;
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const login = await loginAlamo();
-      return await task(login.Token);
-    } catch (error) {
-      lastError = error;
-
-      if (!isAuthError(error) || attempt === maxAttempts) {
-        throw error;
-      }
-
-      console.log(`Tentativa ${attempt} falhou por autenticação. Refazendo login...`);
-    }
+  if (!forceRefresh && tokenAindaValido) {
+    return cachedToken;
   }
 
-  throw lastError;
+  return await loginAlamo();
 }
 
 async function fetchScreen(screenName, loginToken) {
@@ -194,25 +192,37 @@ function buildDashboard(screen, tagsData) {
   };
 }
 
-async function getUsinaDashboard(screenName, loginToken) {
-  const screen = await fetchScreen(screenName, loginToken);
-  const tags = await fetchTags(screenName, loginToken, "0");
+async function getUsinaDashboard(screenName, token) {
+  const screen = await fetchScreen(screenName, token);
+  const tags = await fetchTags(screenName, token, "0");
   return buildDashboard(screen, tags);
 }
 
-async function getUsinaDashboardWithRetry(screenName) {
-  return await runWithAuthRetry(async (token) => {
+// Usa o token atual; se der erro de auth, reloga UMA vez só
+async function getUsinaDashboardSafe(screenName) {
+  let token = await getToken(false);
+
+  try {
     return await getUsinaDashboard(screenName, token);
-  }, 3);
+  } catch (error) {
+    if (!isAuthError(error)) {
+      throw error;
+    }
+
+    console.log(`Token caiu ao buscar ${screenName}. Refazendo login uma vez...`);
+
+    token = await getToken(true);
+    return await getUsinaDashboard(screenName, token);
+  }
 }
 
 app.get("/health", async (req, res) => {
   try {
-    const login = await loginAlamo();
+    const token = await getToken(false);
     res.json({
       ok: true,
-      tokenRecebido: !!login?.Token,
-      homePage: login?.homePage ?? null
+      tokenRecebido: !!token,
+      cachedLoginAt
     });
   } catch (error) {
     res.status(500).json({
@@ -228,11 +238,18 @@ app.get("/api/usinas", (req, res) => {
 
 app.get("/api/raw/screen/:screenName", async (req, res) => {
   try {
-    const result = await runWithAuthRetry(async (token) => {
-      return await fetchScreen(req.params.screenName, token);
-    }, 3);
+    let token = await getToken(false);
 
-    res.json(result);
+    try {
+      const screen = await fetchScreen(req.params.screenName, token);
+      return res.json(screen);
+    } catch (error) {
+      if (!isAuthError(error)) throw error;
+
+      token = await getToken(true);
+      const screen = await fetchScreen(req.params.screenName, token);
+      return res.json(screen);
+    }
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -241,12 +258,18 @@ app.get("/api/raw/screen/:screenName", async (req, res) => {
 app.get("/api/raw/tags/:screenName", async (req, res) => {
   try {
     const timeLastRequest = req.query.timeLastRequest || "0";
+    let token = await getToken(false);
 
-    const result = await runWithAuthRetry(async (token) => {
-      return await fetchTags(req.params.screenName, token, timeLastRequest);
-    }, 3);
+    try {
+      const tags = await fetchTags(req.params.screenName, token, timeLastRequest);
+      return res.json(tags);
+    } catch (error) {
+      if (!isAuthError(error)) throw error;
 
-    res.json(result);
+      token = await getToken(true);
+      const tags = await fetchTags(req.params.screenName, token, timeLastRequest);
+      return res.json(tags);
+    }
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -254,7 +277,7 @@ app.get("/api/raw/tags/:screenName", async (req, res) => {
 
 app.get("/api/dashboard/:screenName", async (req, res) => {
   try {
-    const dashboard = await getUsinaDashboardWithRetry(req.params.screenName);
+    const dashboard = await getUsinaDashboardSafe(req.params.screenName);
     res.json(dashboard);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -265,9 +288,12 @@ app.get("/api/dashboard-all", async (req, res) => {
   try {
     const resultados = [];
 
+    // Garante que já exista token antes de entrar no loop
+    await getToken(false);
+
     for (const usina of USINAS) {
       try {
-        const dashboard = await getUsinaDashboardWithRetry(usina.screenName);
+        const dashboard = await getUsinaDashboardSafe(usina.screenName);
 
         resultados.push({
           ...usina,
